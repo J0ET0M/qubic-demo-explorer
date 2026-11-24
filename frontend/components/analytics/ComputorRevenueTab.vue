@@ -300,14 +300,21 @@ const { truncateAddress } = useFormatting()
                     : revenueData.activeFormula === 2 ? 'bg-success/15 text-success' : 'bg-info/15 text-info'">
           {{ revenueData.activeFormula === 3 ? 'Multi-dimension' : 'Formula V' + revenueData.activeFormula }}
         </span>
+        <span v-if="revenueData.miningDisabled"
+              class="px-1.5 py-0.5 rounded font-semibold bg-warning/15 text-warning"
+              title="DOGE / custom-mining share pipeline is no longer contributing. Mirrors core's REVENUE_DOGE_DISABLED — dogeFactor is forced to full scale for all computors, so mining doesn't differentiate revenue.">
+          Mining disabled (DOGE retired)
+        </span>
         <template v-if="revenueData.activeFormula === 3">
           <span>· TX = asymmetric-L2 over per-tick observation dims (1351-tick circular)</span>
-          <span>· revenue = IPC × txFactor × oracleFactor × √(dogeFactor·S) / S³</span>
+          <span v-if="!revenueData.miningDisabled">· revenue = IPC × txFactor × oracleFactor × √(dogeFactor·S) / S³</span>
+          <span v-else>· revenue = IPC × txFactor × oracleFactor (mining neutralised)</span>
         </template>
         <template v-else-if="revenueData.activeFormula === 2">
           <span>· TX = sliding-window (1351-tick circular)</span>
           <span>· M = (17·tx + 3·oracle) / 20</span>
-          <span>· revenue = IPC × M × (S² + B·E) / (S·(S+B)·S)</span>
+          <span v-if="!revenueData.miningDisabled">· revenue = IPC × M × (S² + B·E) / (S·(S+B)·S)</span>
+          <span v-else>· revenue = IPC × M (mining neutralised)</span>
         </template>
         <template v-else>
           <span>· TX × Vote × Mining (legacy multiplicative)</span>
@@ -330,14 +337,14 @@ const { truncateAddress } = useFormatting()
                 @click="toggleSort('oracleScore')"
                 title="Oracle revenue points = count of queries where commit landed in-quorum. Used in V2."
               >Oracle Score</th>
-              <th class="cursor-pointer select-none text-right" @click="toggleSort('miningScore')">Mining Score</th>
+              <th v-if="!revenueData?.miningDisabled" class="cursor-pointer select-none text-right" @click="toggleSort('miningScore')">Mining Score</th>
               <th class="cursor-pointer select-none text-right" @click="toggleSort('txFactor')">TX %</th>
               <th
                 class="cursor-pointer select-none text-right"
                 @click="toggleSort('oracleFactor')"
                 title="Oracle factor [0..1024]"
               >Oracle %</th>
-              <th class="cursor-pointer select-none text-right" @click="toggleSort('miningFactor')">Mining %</th>
+              <th v-if="!revenueData?.miningDisabled" class="cursor-pointer select-none text-right" @click="toggleSort('miningFactor')">Mining %</th>
               <th
                 v-if="revenueData?.activeFormula === 2"
                 class="cursor-pointer select-none text-right"
@@ -345,7 +352,7 @@ const { truncateAddress } = useFormatting()
                 title="M = (17·tx + 3·oracle) / 20 (V2 only)"
               >M</th>
               <th
-                v-if="revenueData?.activeFormula === 3"
+                v-if="revenueData?.activeFormula === 3 && !revenueData?.miningDisabled"
                 class="cursor-pointer select-none text-right"
                 @click="toggleSort('multiDimDogeRootScaled')"
                 title="√DOGE term = ISqrt(dogeFactor·S), the multiplicative DOGE contribution (multi-dim)"
@@ -373,14 +380,14 @@ const { truncateAddress } = useFormatting()
                 {{ formatAmount(revenueData?.activeFormula === 3 ? c.multiDimTxScore : revenueData?.activeFormula === 2 ? c.slidingWindowTxScore : c.txScore) }}
               </td>
               <td class="text-right font-mono text-xs">{{ formatAmount(c.oracleScore) }}</td>
-              <td class="text-right font-mono text-xs">{{ formatAmount(c.miningScore) }}</td>
+              <td v-if="!revenueData?.miningDisabled" class="text-right font-mono text-xs">{{ formatAmount(c.miningScore) }}</td>
               <td class="text-right font-mono text-xs" :class="factorClass(revenueData?.activeFormula === 3 ? c.multiDimTxFactor : c.txFactor)">{{ factorPct(revenueData?.activeFormula === 3 ? c.multiDimTxFactor : c.txFactor) }}%</td>
               <td class="text-right font-mono text-xs" :class="factorClass(c.oracleFactor)">{{ factorPct(c.oracleFactor) }}%</td>
-              <td class="text-right font-mono text-xs" :class="factorClass(c.miningFactor)">{{ factorPct(c.miningFactor) }}%</td>
+              <td v-if="!revenueData?.miningDisabled" class="text-right font-mono text-xs" :class="factorClass(c.miningFactor)">{{ factorPct(c.miningFactor) }}%</td>
               <td v-if="revenueData?.activeFormula === 2" class="text-right font-mono text-xs" :class="factorClass(c.combinedMandatoryFactor)">
                 {{ factorPct(c.combinedMandatoryFactor) }}%
               </td>
-              <td v-if="revenueData?.activeFormula === 3" class="text-right font-mono text-xs" :class="factorClass(c.multiDimDogeRootScaled)">
+              <td v-if="revenueData?.activeFormula === 3 && !revenueData?.miningDisabled" class="text-right font-mono text-xs" :class="factorClass(c.multiDimDogeRootScaled)">
                 {{ factorPct(c.multiDimDogeRootScaled) }}%
               </td>
               <td class="text-right font-bold">{{ formatAmount(c.revenue) }}</td>
@@ -388,7 +395,7 @@ const { truncateAddress } = useFormatting()
               <td class="text-right font-mono text-xs" :class="c.revenue > 0 ? 'text-success' : 'text-destructive'">{{ revenuePct(c.revenue) }}%</td>
             </tr>
             <tr v-if="paginatedComputors.length === 0">
-              <td :colspan="revenueData?.activeFormula === 3 ? 13 : revenueData?.activeFormula === 2 ? 12 : 11" class="text-center text-foreground-muted py-4">No matching computors</td>
+              <td :colspan="(revenueData?.activeFormula === 3 ? 13 : revenueData?.activeFormula === 2 ? 12 : 11) - (revenueData?.miningDisabled ? (revenueData?.activeFormula === 3 ? 3 : 2) : 0)" class="text-center text-foreground-muted py-4">No matching computors</td>
             </tr>
           </tbody>
         </table>

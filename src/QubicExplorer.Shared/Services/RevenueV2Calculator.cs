@@ -32,6 +32,16 @@ public static class RevenueV2Calculator
     public const uint DefaultV2FromEpoch = 209;
 
     /// <summary>
+    /// Epoch from which DOGE / custom-mining stops contributing to revenue. Mirrors
+    /// core's <c>REVENUE_DOGE_DISABLED</c> compile-time switch in <c>revenue.h:18</c>.
+    /// Set to <c>233</c> because that's the earliest epoch we can verify the switch is on
+    /// in current core (v1.306.0). Older epochs may still have real DOGE participation,
+    /// so the service also keeps the heuristic ("all-zero mining scores → disabled") so
+    /// a historical oddity won't be mis-rendered. Bump if core turns DOGE back on.
+    /// </summary>
+    public const uint DogeDisabledFromEpoch = 233;
+
+    /// <summary>
     /// Input type for the DOGE shares packet (10-bit packed CustomMiningSharesCounter format).
     /// PR #844 removed XMR (input_type 8) and DOGE took over as input_type 11.
     /// Matches qli-manager's li.qubic.micro.revenueIngest/Sources/ExplorerRevenueTickDataSource.cs.

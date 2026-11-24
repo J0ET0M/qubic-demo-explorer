@@ -5720,7 +5720,7 @@ public class ClickHouseQueryService : IDisposable
             SELECT epoch, computor_count, issuance_rate,
                    tx_quorum_score, vote_quorum_score, oracle_quorum_score, mining_quorum_score,
                    active_formula, total_computor_revenue, arb_revenue, computors,
-                   data_tick, created_at
+                   data_tick, created_at, mining_disabled
             FROM computor_revenue FINAL
             WHERE epoch = {epoch:UInt32}";
         AddParam(cmd, "epoch", epoch);
@@ -5745,7 +5745,15 @@ public class ClickHouseQueryService : IDisposable
         var computorsJson  = reader.GetString(10);
         var dtoDataTick    = ToUInt64(reader.GetValue(11));
         var dtoComputedAt  = reader.GetFieldValue<DateTime>(12);
+        var dtoMiningDisabled = reader.GetFieldValue<byte>(13) != 0;
         await reader.CloseAsync();
+        // Hard epoch cutover: on and after DogeDisabledFromEpoch the DOGE
+        // pipeline is retired regardless of what the persisted row says.
+        // Protects against a race where a `computor_revenue` row persisted
+        // before this release (mining_disabled=0 by column default) would
+        // otherwise keep the view showing stale columns until the next
+        // analytics pass rewrites the row.
+        if (dtoEpoch >= RevenueV2Calculator.DogeDisabledFromEpoch) dtoMiningDisabled = true;
 
         var computors = JsonSerializer.Deserialize<ComputorRevenueEntryDto[]>(computorsJson,
             new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
@@ -5774,7 +5782,8 @@ public class ClickHouseQueryService : IDisposable
             ArbRevenue: dtoArbRevenue,
             Computors: computors,
             DataTick: dtoDataTick,
-            ComputedAt: dtoComputedAt
+            ComputedAt: dtoComputedAt,
+            MiningDisabled: dtoMiningDisabled
         );
     }
 
@@ -6401,13 +6410,16 @@ public class ClickHouseQueryService : IDisposable
         var burnAddress = AddressLabelService.BurnAddress;
         var exactHexLen = CoreTransactionInputTypes.PackedComputorInputSize * 2; // 880 * 2 = 1760
 
+        // NO `executed = 1` filter — VoteCounter / DogeMiningShare are protocol
+        // txs stored with executed=false (Bob returns Executed=null → indexer
+        // stores false). See ComputorRevenueService.CalculatePackedScoresAsync
+        // and TickVotePersistenceService for the full rationale.
         await using var cmd = _connection.CreateCommand();
         cmd.CommandText = $@"
             SELECT tick_number, from_address, input_data, hash FROM transactions
             WHERE epoch = {{epoch:UInt32}}
               AND input_type = {{inputType:UInt16}}
               AND to_address = {{burnAddr:String}}
-              AND executed = 1
               AND tick_number <= {{maxTick:UInt64}}
             ORDER BY tick_number, hash";
         AddParam(cmd, "epoch", epoch);

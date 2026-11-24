@@ -1172,6 +1172,7 @@ interface ComputorRevenueDto {
   computors: ComputorRevenueEntryDto[]
   dataTick: number        // highest indexed tick this snapshot was computed against
   computedAt: string      // ISO timestamp when the snapshot was computed
+  miningDisabled: boolean // true when DOGE/custom-mining has stopped contributing (mirrors core REVENUE_DOGE_DISABLED)
 }
 
 // Owner aggregations

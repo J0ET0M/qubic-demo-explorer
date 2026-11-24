@@ -36,11 +36,80 @@ public class TickVotePersistenceService : IDisposable
     }
 
     /// <summary>
+    /// Version marker in <c>indexer_state</c>. Bump when a code change invalidates
+    /// previously-persisted <c>tick_votes</c> state. On startup, if the stored
+    /// version is behind, we delete the watermark + any current-epoch rows so the
+    /// service re-ingests from scratch.
+    ///
+    /// v2 (2026-10): removed the `executed = 1` filter from the vote-tx query —
+    /// protocol txs are stored with executed=false, so the filter had silently
+    /// been dropping every vote packet. Any <c>tick_votes</c> rows written under
+    /// v1 for the current/recent epochs are either empty or missing entirely,
+    /// hence the one-shot reset.
+    /// </summary>
+    private const int CurrentStateVersion = 2;
+    private const string StateVersionKey = "tick_votes_state_version";
+    private int _migrationChecked = 0;
+
+    /// <summary>
+    /// Reset the watermark + delete rows for the current epoch if the stored
+    /// state version is behind. Runs at most once per process. Safe no-op on a
+    /// fresh install (keys / tables don't exist yet).
+    /// </summary>
+    private async Task EnsureStateVersionAsync(uint currentEpoch, CancellationToken ct)
+    {
+        if (System.Threading.Interlocked.Exchange(ref _migrationChecked, 1) != 0) return;
+
+        int installed;
+        try
+        {
+            await using var cmd = _connection.CreateCommand();
+            cmd.CommandText = $"SELECT value FROM indexer_state FINAL WHERE key = '{StateVersionKey}'";
+            var r = await cmd.ExecuteScalarAsync(ct);
+            installed = r == null || r == DBNull.Value
+                ? 0
+                : int.TryParse(r.ToString(), out var v) ? v : 0;
+        }
+        catch { installed = 0; }
+        if (installed >= CurrentStateVersion) return;
+
+        _logger.LogWarning(
+            "Tick vote state v{Installed} < v{Current} — resetting watermark + current-epoch rows to backfill with fixed query",
+            installed, CurrentStateVersion);
+
+        await using (var cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText =
+                "ALTER TABLE indexer_state DELETE WHERE key IN ('tick_votes_last_tick','tick_votes_last_epoch')";
+            try { await cmd.ExecuteNonQueryAsync(ct); } catch { /* table may not exist on fresh install */ }
+        }
+        // Only wipe the current epoch — historical empty partitions are harmless.
+        await using (var cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText = $"ALTER TABLE tick_votes DELETE WHERE epoch = {currentEpoch}";
+            try { await cmd.ExecuteNonQueryAsync(ct); } catch { /* same */ }
+        }
+
+        var now = DateTime.UtcNow;
+        await using (var cmd = _connection.CreateCommand())
+        {
+            cmd.CommandText =
+                $"INSERT INTO indexer_state (key, value, updated_at) VALUES " +
+                $"('{StateVersionKey}', '{CurrentStateVersion}', '{now:yyyy-MM-dd HH:mm:ss.fff}')";
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        _logger.LogInformation("Tick vote state migrated to v{Version}", CurrentStateVersion);
+    }
+
+    /// <summary>
     /// Process the next 676-tick window of vote data and persist it.
     /// Returns true if a window was processed (caller should loop), false if no more work.
     /// </summary>
     public async Task<bool> ProcessNextWindowAsync(uint currentEpoch, CancellationToken ct)
     {
+        await EnsureStateVersionAsync(currentEpoch, ct);
+
         // 1. Determine where we left off
         var (lastEpoch, lastTick) = await GetLastPersistedStateAsync(ct);
 
@@ -123,13 +192,19 @@ public class TickVotePersistenceService : IDisposable
         var exactHexLen = CoreTransactionInputTypes.PackedComputorInputSize * 2;
         var dataHexLen = CoreTransactionInputTypes.PackedComputorDataSize * 2;
 
+        // NO `executed = 1` filter: VoteCounter is a core protocol transaction
+        // broadcast by the tick leader (qubic.cpp makeAndBroadcastTickVotesTransaction).
+        // Protocol txs do NOT go through contract execution, so Bob returns them
+        // with Executed=null, which the indexer stores as `executed=false`.
+        // Filtering on executed=1 silently drops every VoteCounter tx — which is
+        // why this view was blank. OracleEventService has always skipped this
+        // filter for the same reason.
         await using var cmd = _connection.CreateCommand();
         cmd.CommandText = $@"
             SELECT tick_number, from_address, input_data FROM transactions
             WHERE epoch = {epoch}
               AND input_type = {CoreTransactionInputTypes.VoteCounter}
               AND to_address = '{burnAddress}'
-              AND executed = 1
               AND tick_number >= {startTick}
               AND tick_number <= {endTick}
             ORDER BY tick_number, hash";

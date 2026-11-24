@@ -77,6 +77,15 @@ public class ComputorRevenueService : IDisposable
         var voteScores = await CalculateVoteScoresAsync(epoch, addresses, ct);
         var miningScores = await CalculateMiningScoresAsync(epoch, addresses, ct);
 
+        // DOGE / custom-mining is retired on current mainnet (core revenue.h
+        // sets REVENUE_DOGE_DISABLED = 1). Hard cutoff by epoch, with an
+        // all-zero heuristic as a safety net for anything in between — so a
+        // single straggler miner submitting shares after the cutoff cannot
+        // "unretire" the view. Mirrors core: force miningFactor to SCALE for
+        // everyone so mining doesn't drag revenue to zero.
+        var miningDisabled = epoch >= RevenueV2Calculator.DogeDisabledFromEpoch
+                          || miningScores.All(s => s == 0);
+
         // V1 quorum + factors (kept for divergence monitoring; older epochs use this as "active").
         var txQuorum = GetQuorumScore(txScoresV1);
         var voteQuorum = GetQuorumScore(voteScores);
@@ -84,7 +93,16 @@ public class ComputorRevenueService : IDisposable
 
         var txFactorsV1 = ComputeFactors(txScoresV1, txQuorum);
         var voteFactorsV1 = ComputeFactors(voteScores, voteQuorum);
-        var miningFactorsV1 = ComputeFactors(miningScores, miningQuorumV1);
+        var miningFactorsV1 = miningDisabled
+            ? Enumerable.Repeat((ulong)ScalingThreshold, QubicConstants.NumberOfComputors).ToArray()
+            : ComputeFactors(miningScores, miningQuorumV1);
+
+        if (miningDisabled)
+        {
+            _logger.LogInformation(
+                "Mining disabled for epoch {Epoch} (DOGE share packets all zero) — forcing miningFactor=SCALE for all computors (mirrors core REVENUE_DOGE_DISABLED)",
+                epoch);
+        }
 
         // V1 revenue = (tx × vote × mining) × IPC / S³.
         var revenuesV1 = new long[QubicConstants.NumberOfComputors];
@@ -100,10 +118,18 @@ public class ComputorRevenueService : IDisposable
         var (perTickTxCount, initialTick) = await GetPerTickTxCountsAsync(epoch, ct);
         var oracleScores = await CalculateOracleScoresAsync(epoch, ct);
 
+        // When mining is disabled we hand the calculators a synthetic "all-max"
+        // mining-scores vector so their internal rank/quorum math produces
+        // miningFactor = SCALE (matches core REVENUE_DOGE_DISABLED). Historical
+        // epochs with real DOGE participation pass through unchanged.
+        var miningScoresForFormulas = miningDisabled
+            ? Enumerable.Repeat((ulong)ScalingThreshold, QubicConstants.NumberOfComputors).ToArray()
+            : miningScores;
+
         // Picks the legacy (1025-entry) or extended (4097-entry, PR #881) gTxRevenuePoints
         // table depending on the epoch. See QubicProtocolParams.NewTxLimitsFromEpoch.
         var v2 = RevenueV2Calculator.Compute(
-            (long)initialTick, perTickTxCount, oracleScores, miningScores, epoch);
+            (long)initialTick, perTickTxCount, oracleScores, miningScoresForFormulas, epoch);
 
         // Quorum scores for the V2 inputs (sliding-window TX and oracle), reported at top level.
         ulong slidingTxQuorum = ComputeQuorumScore(v2.SlidingWindowTxScoreFull);
@@ -120,7 +146,7 @@ public class ComputorRevenueService : IDisposable
         {
             var dimMap = new RevenueDimensionMap(addresses);
             var obsByTick = await GetPerTickObservationsAsync(epoch, initialTick, perTickTxCount.Length, dimMap, ct);
-            md = MultiDimRevenueCalculator.Compute((long)initialTick, obsByTick, oracleScores, miningScores, epoch);
+            md = MultiDimRevenueCalculator.Compute((long)initialTick, obsByTick, oracleScores, miningScoresForFormulas, epoch);
             multiDimTxQuorum = ComputeQuorumScore(md.TxScore);
         }
 
@@ -182,7 +208,8 @@ public class ComputorRevenueService : IDisposable
             TotalComputorRevenue: totalRevenue,
             ArbRevenue: QubicConstants.IssuanceRate - totalRevenue,
             Computors: entries,
-            DataTick: dataTick
+            DataTick: dataTick,
+            MiningDisabled: miningDisabled
         );
     }
 
@@ -405,12 +432,13 @@ public class ComputorRevenueService : IDisposable
             INSERT INTO computor_revenue
             (epoch, computor_count, issuance_rate, tx_quorum_score, vote_quorum_score,
              oracle_quorum_score, mining_quorum_score, active_formula,
-             total_computor_revenue, arb_revenue, computors, data_tick)
+             total_computor_revenue, arb_revenue, computors, data_tick, mining_disabled)
             VALUES
             ({result.Epoch}, {result.ComputorCount}, {result.IssuanceRate},
              {result.TxQuorumScore}, {result.VoteQuorumScore},
              {result.OracleQuorumScore}, {result.MiningQuorumScore}, {result.ActiveFormula},
-             {result.TotalComputorRevenue}, {result.ArbRevenue}, '{escapedJson}', {result.DataTick})";
+             {result.TotalComputorRevenue}, {result.ArbRevenue}, '{escapedJson}', {result.DataTick},
+             {(result.MiningDisabled ? 1 : 0)})";
 
         await cmd.ExecuteNonQueryAsync(ct);
         _logger.LogInformation("Persisted computor revenue for epoch {Epoch} (formula V{Formula}, {Active} active computors)",
@@ -479,13 +507,19 @@ public class ComputorRevenueService : IDisposable
         var exactHexLen = CoreTransactionInputTypes.PackedComputorInputSize * 2;
         var dataHexLen = CoreTransactionInputTypes.PackedComputorDataSize * 2;
 
+        // NO `executed = 1` filter: VoteCounter (type 1) and DogeMiningShare
+        // (type 11) are core protocol transactions emitted by tick leaders,
+        // not user txs. They do NOT go through contract execution, so Bob
+        // returns Executed=null for them → the indexer stores executed=false.
+        // Filtering on executed=1 silently drops every such row, zeroing out
+        // every computor's vote and mining score. (OracleEventService — same
+        // class of protocol tx — has always correctly skipped this filter.)
         await using var cmd = _connection.CreateCommand();
         cmd.CommandText = $@"
             SELECT tick_number, from_address, input_data FROM transactions
             WHERE epoch = {epoch}
               AND input_type = {inputType}
               AND to_address = '{burnAddress}'
-              AND executed = 1
             ORDER BY tick_number, hash";
 
         var seenTicks = new HashSet<ulong>();

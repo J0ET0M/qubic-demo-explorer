@@ -902,7 +902,14 @@ public record ComputorRevenueDto(
     long ArbRevenue,
     ComputorRevenueEntryDto[] Computors,
     ulong DataTick = 0,                  // highest indexed tick this snapshot was computed against
-    DateTime? ComputedAt = null          // when the snapshot was computed (= row created_at)
+    DateTime? ComputedAt = null,         // when the snapshot was computed (= row created_at)
+    // True when the DOGE/custom-mining pipeline has stopped contributing (no
+    // mining shares submitted for the whole epoch). Mirrors core's
+    // REVENUE_DOGE_DISABLED compile-time switch (revenue.h:18): when set,
+    // dogeFactor is forced to SCALE for all computors so mining doesn't
+    // differentiate revenue. Frontend uses this to hide/grey the mining %
+    // columns instead of showing a sea of zeros.
+    bool MiningDisabled = false
 );
 
 public record ComputorRevenueSimulationRequest(

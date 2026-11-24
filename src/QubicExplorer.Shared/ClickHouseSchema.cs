@@ -888,6 +888,10 @@ public static class ClickHouseSchema
         $"ALTER TABLE {DatabaseName}.computor_revenue ADD COLUMN IF NOT EXISTS oracle_quorum_score UInt64 DEFAULT 0",
         $"ALTER TABLE {DatabaseName}.computor_revenue ADD COLUMN IF NOT EXISTS active_formula UInt8 DEFAULT 1",
         $"ALTER TABLE {DatabaseName}.computor_revenue ADD COLUMN IF NOT EXISTS data_tick UInt64 DEFAULT 0",
+        // Mirrors core's REVENUE_DOGE_DISABLED compile-time switch — set when the
+        // DOGE share pipeline has stopped contributing (all packets zero for the
+        // epoch). Lets the frontend show "disabled" instead of a sea of 0%.
+        $"ALTER TABLE {DatabaseName}.computor_revenue ADD COLUMN IF NOT EXISTS mining_disabled UInt8 DEFAULT 0",
 
         // Contract reserve history. Snapshots the live QU balance of every known
         // smart contract every ~10 minutes (configurable via the analytics service).
