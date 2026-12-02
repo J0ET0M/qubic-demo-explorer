@@ -1,0 +1,8 @@
+<clickhouse>
+    <!-- Server-wide memory ceiling. With a container mem_limit set (see
+         docker-compose.yml), ClickHouse 24.1 reads the cgroup limit and applies
+         this ratio to it, leaving headroom so the kernel OOM-killer never fires;
+         ClickHouse rejects over-budget queries itself instead (graceful
+         MEMORY_LIMIT_EXCEEDED rather than a 137 crash-loop). -->
+    <max_server_memory_usage_to_ram_ratio>0.85</max_server_memory_usage_to_ram_ratio>
+</clickhouse>

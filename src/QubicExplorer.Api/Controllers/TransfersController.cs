@@ -40,6 +40,14 @@ public class TransfersController : ControllerBase
         if (page < 1) page = 1;
         if (limit < 1 || limit > 100) limit = 20;
 
+        // Deep pagination over the global transfer stream buffers offset+limit rows
+        // before the page is reached. Blind paging that deep is a scraper pattern;
+        // legitimate deep access narrows by epoch (which enables partition pruning),
+        // so the guard is lifted once an epoch is specified.
+        const int maxOffset = 10000;
+        if (!epoch.HasValue && (long)(page - 1) * limit > maxOffset)
+            return BadRequest(new { error = $"Pagination too deep (max offset {maxOffset}). Filter by epoch to page further." });
+
         // Parse multiple log types if provided
         List<byte>? logTypes = null;
         if (!string.IsNullOrEmpty(types))

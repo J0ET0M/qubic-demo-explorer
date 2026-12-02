@@ -256,16 +256,18 @@ public class EpochTransitionService : BackgroundService
         var epochMeta = await queryService.GetEpochMetaAsync(epoch, ct);
         if (epochMeta != null && !epochMeta.IsComplete)
         {
-            var updatedMeta = new EpochMetaDto(
+            // Boundary-only update (mark complete): preserve existing stats rather
+            // than re-inserting a zeroed row. ComputeAndStoreEpochStatsAsync below
+            // then fills the real stats, but preserving here avoids a transient
+            // zero window and survives a later failure of that call.
+            await queryService.UpsertEpochBoundaryAsync(
                 epoch,
                 epochMeta.InitialTick,
                 epochMeta.EndTick,
                 epochMeta.EndTickStartLogId,
                 epochMeta.EndTickEndLogId,
                 true, // Mark as complete
-                DateTime.UtcNow
-            );
-            await queryService.UpsertEpochMetaAsync(updatedMeta, ct);
+                ct);
             _logger.LogInformation("Marked epoch {Epoch} as complete in epoch_meta", epoch);
 
             // Compute and store final epoch stats (immutable after this)

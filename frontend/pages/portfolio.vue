@@ -295,9 +295,7 @@ onMounted(() => fetchPortfolio())
     </div>
 
     <!-- Portfolio Table -->
-    <div v-if="loading" class="card">
-      <div class="loading py-12">Loading portfolio...</div>
-    </div>
+    <SkeletonTable v-if="loading" :rows="Math.min(Math.max(addresses.length, 3), 8)" :cols="6" />
 
     <div v-else-if="portfolioData.length > 0" class="card">
       <div class="table-wrapper">

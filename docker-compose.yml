@@ -12,6 +12,12 @@ services:
       - clickhouse_data:/var/lib/clickhouse
       - ./docker/clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
       - ./docker/clickhouse/disable-system-logs.xml:/etc/clickhouse-server/config.d/disable-system-logs.xml:ro
+      - ./docker/clickhouse/memory-limit.xml:/etc/clickhouse-server/config.d/memory-limit.xml:ro
+      - ./docker/clickhouse/memory-profile.xml:/etc/clickhouse-server/users.d/memory-profile.xml:ro
+    # Real cgroup limit so CGroupMemoryTotal stops reading 0 and ClickHouse sizes
+    # its ceiling against this (not the whole 251 GiB host). Leaves ~50 GiB for
+    # the OS + the other containers.
+    mem_limit: 200g
     ports:
       - "8123:8123"  # HTTP interface
       - "9000:9000"  # Native protocol

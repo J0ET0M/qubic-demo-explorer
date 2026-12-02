@@ -25,6 +25,14 @@ public class ClickHouseWriterService : IDisposable
     private readonly List<Tick> _tickBatch = new();
     private readonly List<Transaction> _transactionBatch = new();
     private readonly List<Log> _logBatch = new();
+
+    // EP≥241 prediction-phase events — parsed off the generic log stream (CustomMessage,
+    // log type 255) and flushed to their own tables alongside the generic logs.  See
+    // PredictionLogParser for the body shape and docker/clickhouse/migrate_add_prediction_phase.sql
+    // for the ClickHouse schema.
+    private readonly List<PredictionLogParser.SwitchRow> _predictionSwitchBatch = new();
+    private readonly List<PredictionLogParser.AnswerRow> _predictionAnswerBatch = new();
+    private readonly List<PredictionLogParser.ResultRow> _predictionResultBatch = new();
     private readonly SemaphoreSlim _batchLock = new(1, 1);
     private DateTime _lastFlush = DateTime.UtcNow;
 
@@ -218,6 +226,32 @@ public class ClickHouseWriterService : IDisposable
                         ? it
                         : (ushort)0;
 
+                    // EP≥241 prediction-phase events: core emits PRED_SWI / PRED_ANS / PRED_RES
+                    // as CustomMessage logs.  PredictionLogParser.TryParse yields a typed row
+                    // for each; route them into their own tables (qubic.prediction_switch /
+                    // _answers / _results — see docker/clickhouse/migrate_add_prediction_phase.sql)
+                    // instead of a raw dump in qubic.logs, so the accuracy leaderboard rollup
+                    // doesn't have to parse JSON on every refresh.  Parser returns null for
+                    // non-prediction custom messages; the row then falls through to the generic
+                    // logs batch below.  Writes to the typed tables are additive to the generic
+                    // logs batch — a reader that still wants the raw body can find it there.
+                    if (log.LogType == QubicExplorer.Indexer.Models.BobLogTypes.CustomMessage)
+                    {
+                        var predictionRow = PredictionLogParser.TryParse(log, data.Tick, timestamp);
+                        switch (predictionRow)
+                        {
+                            case PredictionLogParser.SwitchRow sw:
+                                _predictionSwitchBatch.Add(sw);
+                                break;
+                            case PredictionLogParser.AnswerRow ans:
+                                _predictionAnswerBatch.Add(ans);
+                                break;
+                            case PredictionLogParser.ResultRow res:
+                                _predictionResultBatch.Add(res);
+                                break;
+                        }
+                    }
+
                     _logBatch.Add(new Log
                     {
                         TickNumber = data.Tick,
@@ -320,6 +354,15 @@ public class ClickHouseWriterService : IDisposable
                     await bulkCopy.WriteToServerAsync(CreateLogDataReader(_logBatch), cancellationToken);
                 }
 
+                // EP≥241 prediction-phase events — flush alongside the generic logs.  Volumes
+                // are small (one PRED_SWI per epoch; up to 676 PRED_ANS per hour-close; one
+                // PRED_RES per hour), so parameterised INSERTs are fine — no bulk-copy ceremony
+                // for ≤700 rows per flush.
+                if (_predictionSwitchBatch.Count > 0 || _predictionAnswerBatch.Count > 0 || _predictionResultBatch.Count > 0)
+                {
+                    await FlushPredictionBatchesAsync(cancellationToken);
+                }
+
                 // Update last indexed tick (only if we actually have tick data)
                 if (lastTick > 0)
                 {
@@ -334,6 +377,9 @@ public class ClickHouseWriterService : IDisposable
                 _tickBatch.Clear();
                 _transactionBatch.Clear();
                 _logBatch.Clear();
+                _predictionSwitchBatch.Clear();
+                _predictionAnswerBatch.Clear();
+                _predictionResultBatch.Clear();
                 _lastFlush = DateTime.UtcNow;
 
                 return; // Success - exit the retry loop
@@ -437,6 +483,77 @@ public class ClickHouseWriterService : IDisposable
         }
 
         return DateTime.UtcNow;
+    }
+
+    /// <summary>INSERT the current prediction-phase batches into their ClickHouse tables.
+    /// Called from the main flush path on every batch — volumes are tiny (≤700 rows per
+    /// flush worst case) so parameterised INSERTs beat bulk-copy ceremony here.  Each
+    /// table is a ReplacingMergeTree so a re-run of the same tick is idempotent.</summary>
+    private async Task FlushPredictionBatchesAsync(CancellationToken cancellationToken)
+    {
+        if (_connection == null) return;
+
+        if (_predictionSwitchBatch.Count > 0)
+        {
+            foreach (var r in _predictionSwitchBatch)
+            {
+                await using var cmd = _connection.CreateCommand();
+                cmd.CommandText = @"INSERT INTO prediction_switch
+                    (epoch, switch_tick, first_hour, computors_qualified, timestamp)
+                    VALUES ({epoch:UInt32}, {tick:UInt64}, {fh:UInt32}, {cq:UInt32}, {ts:DateTime64(3)})";
+                AddParam(cmd, "epoch", r.Epoch);
+                AddParam(cmd, "tick", r.SwitchTick);
+                AddParam(cmd, "fh", r.FirstHour);
+                AddParam(cmd, "cq", r.ComputorsQualified);
+                AddParam(cmd, "ts", r.Timestamp);
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+
+        if (_predictionAnswerBatch.Count > 0)
+        {
+            foreach (var r in _predictionAnswerBatch)
+            {
+                await using var cmd = _connection.CreateCommand();
+                cmd.CommandText = @"INSERT INTO prediction_answers
+                    (epoch, hour, public_key, answer, solution_tick, solution_index_in_tick, close_tick, timestamp)
+                    VALUES ({epoch:UInt32}, {hour:UInt32}, {pk:String}, {ans:UInt8}, {stick:UInt64}, {sidx:UInt32}, {ctick:UInt64}, {ts:DateTime64(3)})";
+                AddParam(cmd, "epoch", r.Epoch);
+                AddParam(cmd, "hour", r.Hour);
+                AddParam(cmd, "pk", r.PublicKey);
+                AddParam(cmd, "ans", r.Answer);
+                AddParam(cmd, "stick", r.SolutionTick);
+                AddParam(cmd, "sidx", r.SolutionIndexInTick);
+                AddParam(cmd, "ctick", r.CloseTick);
+                AddParam(cmd, "ts", r.Timestamp);
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+
+        if (_predictionResultBatch.Count > 0)
+        {
+            foreach (var r in _predictionResultBatch)
+            {
+                await using var cmd = _connection.CreateCommand();
+                cmd.CommandText = @"INSERT INTO prediction_results
+                    (epoch, hour, target, store_tick, timestamp)
+                    VALUES ({epoch:UInt32}, {hour:UInt32}, {tgt:UInt8}, {tick:UInt64}, {ts:DateTime64(3)})";
+                AddParam(cmd, "epoch", r.Epoch);
+                AddParam(cmd, "hour", r.Hour);
+                AddParam(cmd, "tgt", r.Target);
+                AddParam(cmd, "tick", r.StoreTick);
+                AddParam(cmd, "ts", r.Timestamp);
+                await cmd.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+    }
+
+    /// <summary>Project-local parameter adder — mirrors <c>WebPushService.AddParam</c> so the
+    /// ClickHouse driver's typed parameter shape stays in one convention.</summary>
+    private static void AddParam(System.Data.Common.DbCommand cmd, string name, object value)
+    {
+        cmd.Parameters.Add(new ClickHouse.Client.ADO.Parameters.ClickHouseDbParameter
+            { ParameterName = name, Value = value });
     }
 
     private async Task UpdateLastTickAsync(ulong tick, CancellationToken cancellationToken)

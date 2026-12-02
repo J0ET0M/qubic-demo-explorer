@@ -951,6 +951,18 @@ public class ClickHouseQueryService : IDisposable
         await using var cmd = _connection.CreateCommand();
         if (useUnionForLogs)
         {
+            // Order + limit INSIDE each branch: because the inner ORDER BY matches
+            // the table's sort key (tick_number, log_id), ClickHouse reads newest
+            // granules first and stops as soon as it has `scan` rows — no full-table
+            // scan, and a bounded top-N heap instead of buffering every matching row.
+            // Each branch yields at most `scan` = offset+limit+1 rows, so the merged
+            // set the outer query sees is tiny.
+            //
+            // Dedup (self-transfers appear in both branches; ReplacingMergeTree leaves
+            // unmerged duplicates) is done with LIMIT 1 BY (tick_number, log_id) — that
+            // pair uniquely identifies a log row after RMT collapse — which is a cheap
+            // bounded op, NOT the all-column GROUP BY hash table that was OOM-killing
+            // the server on hot wallets.
             cmd.CommandText = $@"
                 SELECT tick_number, epoch, log_id, log_type, tx_hash, source_address,
                        dest_address, amount, asset_name, timestamp
@@ -958,14 +970,17 @@ public class ClickHouseQueryService : IDisposable
                     SELECT tick_number, epoch, log_id, log_type, tx_hash, source_address,
                            dest_address, amount, asset_name, timestamp
                     FROM logs PREWHERE source_address = {{addr:String}} {whereClause}
+                    ORDER BY tick_number DESC, log_id DESC
+                    LIMIT {{scan:UInt32}}
                     UNION ALL
                     SELECT tick_number, epoch, log_id, log_type, tx_hash, source_address,
                            dest_address, amount, asset_name, timestamp
                     FROM logs PREWHERE dest_address = {{addr:String}} {whereClause}
+                    ORDER BY tick_number DESC, log_id DESC
+                    LIMIT {{scan:UInt32}}
                 )
-                GROUP BY tick_number, epoch, log_id, log_type, tx_hash, source_address,
-                         dest_address, amount, asset_name, timestamp
                 ORDER BY tick_number DESC, log_id DESC
+                LIMIT 1 BY tick_number, log_id
                 LIMIT {{lim:UInt32}} OFFSET {{off:UInt32}}";
         }
         else
@@ -993,6 +1008,10 @@ public class ClickHouseQueryService : IDisposable
             AddParam(cmd, "minAmt", minAmount.Value);
         AddParam(cmd, "lim", (uint)fetchLimit);
         AddParam(cmd, "off", (uint)offset);
+        // Depth each UNION branch must reach so the outer OFFSET+LIMIT can be satisfied
+        // after dedup. Bounded by the API's max-offset guard, so this stays small.
+        if (useUnionForLogs)
+            AddParam(cmd, "scan", (uint)(offset + fetchLimit));
 
         var items = new List<TransferDto>();
         await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -3648,6 +3667,37 @@ public class ClickHouseQueryService : IDisposable
     /// <summary>
     /// Upsert epoch metadata
     /// </summary>
+    /// <summary>
+    /// Update ONLY the tick/log boundaries and completeness of an epoch_meta row,
+    /// preserving any stats (tx_count, tick_count, total_volume, …) that
+    /// ComputeAndStoreEpochStatsAsync already stored for it.
+    ///
+    /// epoch_meta is a ReplacingMergeTree keyed on the newest updated_at, so a
+    /// boundary-only DTO (whose stats default to 0) passed to UpsertEpochMetaAsync
+    /// re-inserts a full row with zeroed stats and WIPES the counts — the cause of
+    /// the "tx count unavailable for older epochs" regression, where the
+    /// once-per-minute EpochMetaSyncService kept clobbering computed stats.
+    /// Read-modify-write (same lesson as the Keycloak partial-PUT bug) avoids it.
+    /// </summary>
+    public async Task UpsertEpochBoundaryAsync(
+        uint epoch, ulong initialTick, ulong endTick,
+        ulong endTickStartLogId, ulong endTickEndLogId, bool isComplete,
+        CancellationToken ct = default)
+    {
+        var existing = await GetEpochMetaAsync(epoch, ct);
+        var dto = (existing ?? new EpochMetaDto(epoch, 0, 0, 0, 0, false, DateTime.UtcNow)) with
+        {
+            Epoch = epoch,
+            InitialTick = initialTick,
+            EndTick = endTick,
+            EndTickStartLogId = endTickStartLogId,
+            EndTickEndLogId = endTickEndLogId,
+            IsComplete = isComplete,
+            UpdatedAt = DateTime.UtcNow,
+        };
+        await UpsertEpochMetaAsync(dto, ct);
+    }
+
     public async Task UpsertEpochMetaAsync(EpochMetaDto epochMeta, CancellationToken ct = default)
     {
         await using var cmd = _connection.CreateCommand();

@@ -80,6 +80,14 @@ public class AddressController : ControllerBase
         if (page < 1) page = 1;
         if (limit < 1 || limit > 100) limit = 20;
 
+        // Deep pagination forces each UNION branch to read offset+limit rows before the
+        // page is reached; for a hot wallet that re-scans the table. Blind paging past
+        // this depth is a scraper pattern, not a UI one — callers must narrow by epoch
+        // or type to go further. Bounds the `scan` parameter and keeps ClickHouse cheap.
+        const int maxOffset = 10000;
+        if ((long)(page - 1) * limit > maxOffset)
+            return BadRequest(new { error = $"Pagination too deep (max offset {maxOffset}). Narrow the query with epoch or type to page further." });
+
         var result = await _cache.GetOrSetAsync(
             $"address:transfers:{address}:{page}:{limit}:{type}:{fromAddress}:{toAddress}:{minAmount}:{epoch}",
             AnalyticsCacheService.AddressSummaryTtl,

@@ -13,6 +13,14 @@ const isLegacyHost = computed(() =>
 </script>
 
 <template>
+  <!-- Top progress bar during route navigation. Pages block on `await useAsyncData`,
+       so on an uncached first view the bar stays up for the whole fetch; the 200ms
+       throttle suppresses it on fast (cached) navigations so there's no flicker. -->
+  <NuxtLoadingIndicator
+    color="linear-gradient(to right, var(--color-accent), var(--color-accent-light))"
+    :height="3"
+    :throttle="200"
+  />
   <LegacyExplorerNotice v-if="isLegacyHost" :new-url="NEW_URL" />
   <NuxtLayout v-else>
     <NuxtPage />

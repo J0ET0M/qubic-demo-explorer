@@ -161,18 +161,45 @@ public class EpochController : ControllerBase
         [FromBody] EpochMetaRequest request,
         CancellationToken ct = default)
     {
-        var dto = new QubicExplorer.Shared.DTOs.EpochMetaDto(
+        // Boundary-only admin update: preserve any computed stats for the epoch
+        // instead of zeroing them via epoch_meta's ReplacingMergeTree.
+        await _queryService.UpsertEpochBoundaryAsync(
             epoch,
             request.InitialTick,
             request.EndTick,
             request.EndTickStartLogId,
             request.EndTickEndLogId,
             request.EndTick > 0,
-            DateTime.UtcNow
-        );
-
-        await _queryService.UpsertEpochMetaAsync(dto, ct);
+            ct);
         return Ok(new { success = true, epoch });
+    }
+
+    /// <summary>
+    /// Recompute and store an epoch's aggregate stats (tx_count, tick_count,
+    /// volume, active addresses, …) from the insert-fed materialized views and the
+    /// ticks table. Pruning-proof: the MVs retain original counts even after raw
+    /// transactions/logs are pruned. Use to repair epoch_meta rows whose stats were
+    /// zeroed by the old boundary-only upsert clobber.
+    /// </summary>
+    [HttpPost("{epoch}/recompute-stats")]
+    [AdminApiKey]
+    public async Task<IActionResult> RecomputeEpochStats(uint epoch, CancellationToken ct = default)
+    {
+        var meta = await _queryService.GetEpochMetaAsync(epoch, ct);
+        if (meta == null)
+            return NotFound(new { error = $"No epoch_meta row for epoch {epoch}; sync its boundaries first." });
+
+        await _queryService.ComputeAndStoreEpochStatsAsync(epoch, ct);
+
+        var updated = await _queryService.GetEpochMetaAsync(epoch, ct);
+        return Ok(new
+        {
+            epoch,
+            txCount = updated?.TxCount ?? 0,
+            tickCount = updated?.TickCount ?? 0,
+            totalVolume = updated?.TotalVolume ?? 0,
+            activeAddresses = updated?.ActiveAddresses ?? 0,
+        });
     }
 
     /// <summary>

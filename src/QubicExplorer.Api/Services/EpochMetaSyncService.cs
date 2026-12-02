@@ -165,17 +165,17 @@ public class EpochMetaSyncService : BackgroundService
             var endTick = epochInfo.EndTick > 0 ? epochInfo.EndTick : epochInfo.FinalTick;
             var isComplete = endTick > 0 && endTick > initialTick;
 
-            var dto = new EpochMetaDto(
+            // Boundary-only update: preserve stats already computed for this epoch.
+            // Rebuilding a full DTO here would zero tx_count/tick_count/volume and,
+            // via epoch_meta's ReplacingMergeTree, wipe them (older-epoch tx loss).
+            await queryService.UpsertEpochBoundaryAsync(
                 epochInfo.Epoch,
                 initialTick,
                 endTick,
                 epochInfo.EndTickStartLogId,
                 epochInfo.EndTickEndLogId,
                 isComplete,
-                DateTime.UtcNow
-            );
-
-            await queryService.UpsertEpochMetaAsync(dto, ct);
+                ct);
             _logger.LogInformation("Synced epoch {Epoch} metadata (initialTick={InitialTick}, endTick={EndTick}, complete={IsComplete})",
                 epoch, initialTick, endTick, isComplete);
         }

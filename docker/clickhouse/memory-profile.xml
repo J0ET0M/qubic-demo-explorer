@@ -1,0 +1,13 @@
+<clickhouse>
+    <profiles>
+        <default>
+            <!-- No single query may take the whole box. The address-transfers
+                 query (ClickHouseQueryService) GROUP BYs a hot wallet's entire
+                 history in RAM before LIMIT; these two settings make it spill to
+                 disk and, failing that, be rejected instead of OOM-killing the
+                 server. Remove / raise once the query itself is fixed (Layer 2). -->
+            <max_memory_usage>42949672960</max_memory_usage>                       <!-- 40 GiB per query -->
+            <max_bytes_before_external_group_by>21474836480</max_bytes_before_external_group_by> <!-- 20 GiB: spill GROUP BY to disk -->
+        </default>
+    </profiles>
+</clickhouse>
